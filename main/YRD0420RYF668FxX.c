@@ -49,9 +49,9 @@ static void epaper_enter_fiti_command(void) {
     Epaper_Write_Command(0x4D);
     Epaper_Write_Data(0x78);
 
-    // R00 PSR
+    // R00 PSR (enable booster, scan up, shift left)
     Epaper_Write_Command(0x00);
-    Epaper_Write_Data(0x0F);
+    Epaper_Write_Data(0x0D);
     Epaper_Write_Data(0x29);
 
     // R06 BTST (7 bytes)
@@ -199,20 +199,73 @@ void Epaper_Write_Data(uint8_t data) {
     epaper_set_level(EPAPER_CS_GPIO, 1);
 }
 
-// BUSY 等待 (PDF 页 8: Low=busy, 超时 30s 安全)
+// BUSY 等待
+// 规格书说明：BUSY 为低时表示：
+//  1. 正在输出显示波形 (Outputting display waveform)
+//  2. 正在与数字温度传感器通信 (Communicating with digital temperature sensor)
+// BUSY 为低时，操作不应被中断，不应发送命令
+// 超时 30s（PDF 6.2: 全刷约 20s）
 void Epaper_READBUSY(void) {
+    int busy_level = epaper_get_level(EPAPER_BUSY_GPIO);
+    ESP_LOGI(TAG, "READBUSY: initial BUSY=%d (0=busy/outputting waveform, 1=ready)", busy_level);
+    
+    // 如果初始 BUSY=1（就绪），直接返回
+    if (busy_level == 1) {
+        ESP_LOGI(TAG, "READBUSY: already ready, elapsed=0 ms");
+        delay_us(100);
+        return;
+    }
+    
+    // BUSY=0 表示正在输出显示波形（正常状态）
+    ESP_LOGI(TAG, "READBUSY: BUSY is LOW - EPD is outputting display waveform (normal)");
+    
     const TickType_t start = xTaskGetTickCount();
     const TickType_t timeout_ticks = pdMS_TO_TICKS(30000);  // 30s (PDF 6.2: ~20s full)
+    int check_count = 0;
+    int last_busy = busy_level;
+    int stable_count = 0;
+    
     while (epaper_get_level(EPAPER_BUSY_GPIO) == 0) {
         if (epaper_override_pressed()) {
             ESP_LOGW(TAG, "BUSY override button pressed, skipping wait");
             break;
         }
         vTaskDelay(pdMS_TO_TICKS(10));
+        check_count++;
+        
+        int current_busy = epaper_get_level(EPAPER_BUSY_GPIO);
+        if (current_busy == last_busy) {
+            stable_count++;
+        } else {
+            stable_count = 0;
+            ESP_LOGI(TAG, "READBUSY: BUSY changed %d->%d", last_busy, current_busy);
+        }
+        last_busy = current_busy;
+        
+        if (check_count % 100 == 0) {  // 每 1 秒打印一次
+            unsigned long elapsed = (unsigned long)((xTaskGetTickCount() - start) * portTICK_PERIOD_MS);
+            ESP_LOGI(TAG, "READBUSY: waiting... elapsed=%lu ms, BUSY=%d (outputting waveform, stable for %d checks)", 
+                     elapsed, current_busy, stable_count);
+            if (elapsed > 25000) {
+                ESP_LOGW(TAG, "BUSY has been LOW for >25s - refresh may be stuck or taking longer than expected");
+            }
+        }
+        
         if ((xTaskGetTickCount() - start) > timeout_ticks) {
-            ESP_LOGW(TAG, "BUSY pin timeout");
+            ESP_LOGW(TAG, "BUSY pin timeout after %lu ms, BUSY=%d", 
+                     (unsigned long)((xTaskGetTickCount() - start) * portTICK_PERIOD_MS),
+                     current_busy);
+            ESP_LOGW(TAG, "BUSY stayed LOW for 30s - EPD may be stuck outputting waveform");
+            ESP_LOGW(TAG, "Possible causes: 1) Refresh command format incorrect 2) EPD hardware issue 3) Need longer wait");
             break;
         }
+    }
+    int final_busy = epaper_get_level(EPAPER_BUSY_GPIO);
+    unsigned long elapsed_ms = (unsigned long)((xTaskGetTickCount() - start) * portTICK_PERIOD_MS);
+    if (final_busy == 1) {
+        ESP_LOGI(TAG, "READBUSY: done, BUSY=1 (ready), elapsed=%lu ms - refresh complete", elapsed_ms);
+    } else {
+        ESP_LOGW(TAG, "READBUSY: done, BUSY=%d, elapsed=%lu ms - timeout or override", final_busy, elapsed_ms);
     }
     delay_us(100);
 }
@@ -262,7 +315,24 @@ void Epaper_Initial(void) {
     ESP_LOGI(TAG, "Power On: GDR before=%d BUSY=%d", 
              epaper_get_level(EPAPER_GDR_GPIO), epaper_get_level(EPAPER_BUSY_GPIO));
     Epaper_Write_Command(CMD_POWER_ON);
-    Epaper_READBUSY();
+    
+    // Power On 后 BUSY 应该短暂变低然后变高（~50-100ms）
+    // 如果一直为低，可能是 EPD 控制器未响应或 BUSY 引脚问题
+    ESP_LOGI(TAG, "Waiting for Power On BUSY (expect ~50-100ms)...");
+    TickType_t power_on_start = xTaskGetTickCount();
+    int power_on_busy_timeout = 0;
+    while (epaper_get_level(EPAPER_BUSY_GPIO) == 0) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+        if ((xTaskGetTickCount() - power_on_start) > pdMS_TO_TICKS(5000)) {
+            ESP_LOGW(TAG, "Power On BUSY timeout after 5s, continuing anyway (EPD may be stuck)");
+            power_on_busy_timeout = 1;
+            break;
+        }
+    }
+    if (!power_on_busy_timeout) {
+        ESP_LOGI(TAG, "Power On BUSY ready after %lu ms", 
+                 (unsigned long)((xTaskGetTickCount() - power_on_start) * portTICK_PERIOD_MS));
+    }
 
     // GDR 检查 (PDF 页 7-8: ~50ms 高, Booster 稳定)
     ESP_LOGI(TAG, "After Power On: GDR=%d BUSY=%d", 
@@ -333,6 +403,24 @@ void Epaper_load_E5_image_new(const uint8_t *image_bytes) {
     }
     delay_ms(2);
     ESP_LOGI(TAG, "Legacy data write complete");
+    
+    // 数据写入后等待 BUSY 就绪（确保数据已写入 RAM）
+    ESP_LOGI(TAG, "Waiting for BUSY after data write...");
+    int busy_after_write = epaper_get_level(EPAPER_BUSY_GPIO);
+    ESP_LOGI(TAG, "BUSY after data write: %d", busy_after_write);
+    if (busy_after_write == 0) {
+        TickType_t write_wait_start = xTaskGetTickCount();
+        while (epaper_get_level(EPAPER_BUSY_GPIO) == 0) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            if ((xTaskGetTickCount() - write_wait_start) > pdMS_TO_TICKS(1000)) {
+                ESP_LOGW(TAG, "BUSY timeout after data write, continuing");
+                break;
+            }
+        }
+        ESP_LOGI(TAG, "BUSY ready after data write (waited %lu ms)", 
+                 (unsigned long)((xTaskGetTickCount() - write_wait_start) * portTICK_PERIOD_MS));
+    }
+    
     ESP_LOGI(TAG, "Legacy image loaded: 30000 bytes via DTM1");
 #else
     epaper_reset_cursor();
@@ -406,21 +494,79 @@ static void epaper_fill_planes(uint8_t bw_value, uint8_t ry_value) {
 #endif
 }
 
-// 更新并深睡 (PDF 页 50: Display refresh → Power Off → Deep Sleep; 移除无效激活)
+// 更新并深睡 (PDF 页 50: Display refresh → Power Off → Deep Sleep)
 void Epaper_Update_and_Deepsleep(void) {
-#if EPD_USE_LEGACY_FLOW
-    // Legacy: 0x12 + 0x00 刷新
-    Epaper_Write_Command(CMD_DISPLAY_REFRESH_LEGACY);
-    Epaper_Write_Data(0x00);
-    ESP_LOGI(TAG, "Legacy refresh triggered");
-    Epaper_READBUSY();
-#else
+    // 刷新前确保 BUSY 就绪（数据写入完成后应该就绪）
+    ESP_LOGI(TAG, "Pre-refresh: checking BUSY status...");
+    int pre_busy = epaper_get_level(EPAPER_BUSY_GPIO);
+    ESP_LOGI(TAG, "Pre-refresh BUSY=%d (expect 1=ready)", pre_busy);
+    
+    if (pre_busy == 0) {
+        ESP_LOGW(TAG, "BUSY is LOW before refresh, waiting for ready...");
+        TickType_t wait_start = xTaskGetTickCount();
+        while (epaper_get_level(EPAPER_BUSY_GPIO) == 0) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            if ((xTaskGetTickCount() - wait_start) > pdMS_TO_TICKS(2000)) {
+                ESP_LOGW(TAG, "BUSY not ready after 2s, proceeding anyway");
+                break;
+            }
+        }
+    }
+    
+    // 确保 Display Update Control 1 设置为全刷模式
+    ESP_LOGI(TAG, "Setting Display Update Control 1 (0x21 0x00)...");
+    Epaper_Write_Command(CMD_DISPLAY_UPDATE_CONTROL1);
+    Epaper_Write_Data(0x00);  // Full update
+    delay_ms(10);  // 短暂延迟确保命令完成
+    
     // Display Update Control 2 (PDF 页 10: 0xC7 = LOAD=1 OTP, UDS=1, VCOM=1, RPI/BPI/CPI=1)
+    // 注意：根据规格书，BUSY 为低时表示正在输出显示波形
+    ESP_LOGI(TAG, "Triggering display refresh (0x22 0xC7 + 0x20)...");
+    int busy_before_refresh = epaper_get_level(EPAPER_BUSY_GPIO);
+    ESP_LOGI(TAG, "BUSY before refresh command: %d (expect 1=ready)", busy_before_refresh);
+    
+    if (busy_before_refresh == 0) {
+        ESP_LOGW(TAG, "WARNING: BUSY is LOW before refresh - EPD may be stuck in previous operation!");
+        ESP_LOGW(TAG, "Waiting for BUSY to go HIGH before refresh...");
+        TickType_t pre_wait = xTaskGetTickCount();
+        while (epaper_get_level(EPAPER_BUSY_GPIO) == 0) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            if ((xTaskGetTickCount() - pre_wait) > pdMS_TO_TICKS(5000)) {
+                ESP_LOGW(TAG, "BUSY timeout before refresh - EPD may be stuck!");
+                break;
+            }
+        }
+    }
+    
+    // 发送刷新命令
     Epaper_Write_Command(CMD_DISPLAY_UPDATE_CONTROL2);
     Epaper_Write_Data(0xC7);
-    ESP_LOGI(TAG, "Refresh triggered (OTP LUT), waiting BUSY ~20s...");
+    // Master activation (spec: must follow 0x22 to start waveform output)
+    Epaper_Write_Command(CMD_MASTER_ACTIVATION);
+    
+    // 快速检测 BUSY 变化（捕获短暂的高电平）
+    // BUSY 应该在刷新命令后短暂变高（<0.5ms），然后变低（开始刷新）
+    delay_us(100);  // 100us 延迟后检测
+    int busy_100us = epaper_get_level(EPAPER_BUSY_GPIO);
+    delay_us(400);  // 再等 400us，总共 500us
+    int busy_500us = epaper_get_level(EPAPER_BUSY_GPIO);
+    delay_us(500);  // 再等 500us，总共 1ms
+    int busy_1ms = epaper_get_level(EPAPER_BUSY_GPIO);
+    
+    ESP_LOGI(TAG, "BUSY after refresh: 100us=%d, 500us=%d, 1ms=%d", busy_100us, busy_500us, busy_1ms);
+    
+    // 根据规格书，刷新开始后 BUSY 应该变低（正在输出显示波形）
+    if (busy_1ms == 1) {
+        ESP_LOGW(TAG, "BUSY still HIGH 1ms after refresh - refresh may not have started!");
+        ESP_LOGW(TAG, "Possible issues: 1) Refresh command format 2) Display Update Control 1 3) Data not written");
+    } else if (busy_1ms == 0) {
+        ESP_LOGI(TAG, "BUSY went LOW after refresh - refresh started (outputting display waveform)");
+    }
+    
+    // 等待 BUSY 变高（刷新完成）
+    // 根据规格书，BUSY 为低时表示正在输出显示波形，完成后应该变高
+    ESP_LOGI(TAG, "Waiting for BUSY to go HIGH (refresh complete, expect ~20s)...");
     Epaper_READBUSY();  // ~20s full (PDF 6.2)
-#endif
 
     // Power Off
     Epaper_Write_Command(CMD_POWER_OFF);

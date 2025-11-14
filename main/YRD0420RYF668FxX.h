@@ -34,6 +34,7 @@
 #define CMD_SET_RAM_Y_COUNTER        0x4F  // Set RAM Y Address Counter (2 bytes, optional)
 #define CMD_DATA_START_TRANSMISSION1 0x24  // Write B/W RAM (N bytes)
 #define CMD_DATA_START_TRANSMISSION2 0x26  // Write R/Y RAM (N bytes)
+#define CMD_MASTER_ACTIVATION        0x20  // Master Activation (trigger display update pipeline)
 #define CMD_DATA_ENTRY_MODE          0x11  // Data Entry Mode (0x03: X+, Y+)
 #define CMD_DISPLAY_UPDATE_CONTROL1  0x21  // Update Control 1 (1 byte: 0x00 full / 0xC0 partial)
 #define CMD_DISPLAY_UPDATE_CONTROL2  0x22  // Update Control 2 (1 byte: 0xC7 OTP LUT + normal)
@@ -43,9 +44,9 @@
 #define CMD_DATA_START_TRANSMISSION  0x10  // Legacy DTM1
 #define CMD_DISPLAY_REFRESH_LEGACY   0x12  // Legacy refresh (often with 0x00)
 
-// 启用 Legacy 兼容路径（与官方示例一致）。若为 0 则使用 0x24/0x26 + 0x22。
+// 4.2" 四色面板需要双平面写入，默认禁用 Legacy (0x10) 单通道流程
 #ifndef EPD_USE_LEGACY_FLOW
-#define EPD_USE_LEGACY_FLOW 1
+#define EPD_USE_LEGACY_FLOW 0
 #endif
 // 引脚宏 (ESP32S3 实际连线)
 #define EPAPER_GDR_GPIO      GPIO_NUM_18  // GDR (Gate Drive Ready, O)
