@@ -1,0 +1,69 @@
+# ESP-IDF build system
+build/
+sdkconfig
+sdkconfig.old
+sdkconfig.defaults
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+ENV/
+.venv
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Compiled files
+*.o
+*.a
+*.elf
+*.bin
+*.map
+
+# Debug files
+*.dSYM/
+*.su
+*.idb
+*.pdb
+
+# Logs
+*.log
+
+# Temporary files
+*.tmp
+*.bak
+*.cache
+
+# Flash/download files
+flash_args
+flash_app_args
+flash_bootloader_args
+flash_project_args
+bootloader-flash_args
+partition-table-flash_args
+flasher_args.json
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+*.ninja
+compile_commands.json
+
+# Partition table binaries
+partition_table/*.bin
+
+# Bootloader binaries
+bootloader/*.bin
+bootloader/*.elf
+bootloader/*.map
